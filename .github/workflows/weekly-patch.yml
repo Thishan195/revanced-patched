@@ -10,6 +10,10 @@ on:
         description: "Build even if this patch version was already built"
         type: boolean
         default: false
+      prerelease:
+        description: "Publish as a pre-release"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -35,6 +39,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           FORCE: ${{ inputs.force || 'false' }}
+          PRERELEASE: ${{ inputs.prerelease || 'false' }}
           RESEAM_KEYSTORE_BASE64: ${{ secrets.RESEAM_KEYSTORE_BASE64 }}
           RESEAM_KEYSTORE_PASSWORD: ${{ secrets.RESEAM_KEYSTORE_PASSWORD }}
         run: python3 scripts/build.py
@@ -46,16 +51,22 @@ jobs:
           TAG: ${{ steps.build.outputs.release_tag }}
           PATCH_VERSION: ${{ steps.build.outputs.patch_version }}
           YOUTUBE_VERSION: ${{ steps.build.outputs.youtube_version }}
+          MUSIC_VERSION: ${{ steps.build.outputs.music_version }}
+          PRERELEASE: ${{ steps.build.outputs.prerelease }}
         run: |
           set -euo pipefail
           cat > notes.md <<EOF
-          YouTube ${YOUTUBE_VERSION} patched with anddea ReVanced Extended patches ${PATCH_VERSION}.
-          Package: com.thishan.youtube (GmsCore / MicroG required for sign-in).
-          Variants: universal, arm64-v8a, armeabi-v7a, x86, x86_64 (x86 for Chromebook / PC emulator).
+          YouTube ${YOUTUBE_VERSION} and YouTube Music ${MUSIC_VERSION} patched with anddea ReVanced Extended patches ${PATCH_VERSION}.
+
+          YouTube: package com.thishan.youtube — variants universal, arm64-v8a, armeabi-v7a, x86, x86_64 (x86 for Chromebook / PC emulator).
+          YouTube Music: package com.thishan.music — variants universal, arm64-v8a, armeabi-v7a (Google ships no x86/x86_64 Music build).
+          GmsCore / MicroG required for sign-in.
           EOF
+          args=()
+          if [ "$PRERELEASE" = "true" ]; then args+=(--prerelease); fi
           gh release create "$TAG" dist/*.apk \
-            --title "YouTube ${YOUTUBE_VERSION} RVX ${PATCH_VERSION}" \
-            --notes-file notes.md
+            --title "YouTube ${YOUTUBE_VERSION} + Music ${MUSIC_VERSION} RVX ${PATCH_VERSION}" \
+            --notes-file notes.md "${args[@]}"
           python3 - <<'PY'
           import json, os, datetime
           p = "logs/patch-log.json"
@@ -64,7 +75,9 @@ jobs:
               "date": datetime.datetime.now(datetime.timezone.utc).isoformat(),
               "patch_version": os.environ["PATCH_VERSION"],
               "youtube_version": os.environ["YOUTUBE_VERSION"],
+              "music_version": os.environ["MUSIC_VERSION"],
               "release_tag": os.environ["TAG"],
+              "prerelease": os.environ.get("PRERELEASE") == "true",
               "status": "success",
           })
           json.dump(log, open(p, "w"), indent=2)
@@ -72,5 +85,5 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add logs/patch-log.json
-          git commit -m "log: built RVX ${PATCH_VERSION} for YouTube ${YOUTUBE_VERSION}"
+          git commit -m "log: built RVX ${PATCH_VERSION} for YouTube ${YOUTUBE_VERSION} + Music ${MUSIC_VERSION}"
           git push
