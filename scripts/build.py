@@ -1,23 +1,35 @@
 #!/usr/bin/env python3
-"""Weekly ReVanced Extended (anddea) YouTube patch builder.
+"""Weekly ReVanced Extended (anddea) YouTube + YouTube Music builder.
 
 Checks anddea/revanced-patches latest release, compares with
-logs/patch-log.json, and if new: downloads a compatible original
-YouTube APK (apkeep/APKPure mirror), VERIFIES it is Google-signed
-(pinned cert digests, package + version checked, rejected on
-mismatch), patches it with the Reseam CLI version matching the
-bundle's engine (GmsCore support, package com.thishan.youtube),
-and produces universal / arm64-v8a / armeabi-v7a / x86 / x86_64
-APKs signed with our keystore. The x86 variants (Chromebook / PC
-Android emulator) are derived from the universal APK by stripping
-the other ABIs' native libraries and re-signing with the same key:
-Reseam native-code patches only edit ARM libraries and fail when
-patching for a non-ARM device ABI, while the universal build
-already carries the x86/x86_64 libraries.
+logs/patch-log.json, and if new (or the last entry has no Music
+build yet): downloads compatible original APKs (apkeep/APKPure
+mirror), VERIFIES they are Google-signed (pinned cert digests per
+app, package + version checked, rejected on mismatch), patches
+them with the Reseam CLI version matching the bundle's engine
+(GmsCore support; packages com.thishan.youtube / com.thishan.music),
+signed with our keystore.
+
+YouTube: universal / arm64-v8a / armeabi-v7a / x86 / x86_64. The
+x86 variants (Chromebook / PC Android emulator) are derived from
+the universal APK by stripping the other ABIs' native libraries
+and re-signing with the same key: Reseam native-code patches only
+edit ARM libraries and fail when patching for a non-ARM device
+ABI, while the universal build already carries x86/x86_64 libs.
+
+YouTube Music: originals are per-arch XAPK bundles (base + language
+/density splits, arch libs in the base) and Google ships no
+x86/x86_64 Music build, so variants are arm64-v8a / armeabi-v7a
+(each patched from its own verified original; the XAPK base is
+signature-verified before APKEditor merges the splits into one
+APK) plus a universal APK combining both ARM lib sets. A Music
+version is only used when both arch originals exist.
 
 Outputs (when a build happens):
   dist/youtube-<yt>-rvx-<patch>-{universal,arm64-v8a,armeabi-v7a,x86,x86_64}.apk
-  build-info.json {patch_version, youtube_version, release_tag, assets}
+  dist/youtube-music-<music>-rvx-<patch>-{universal,arm64-v8a,armeabi-v7a}.apk
+  build-info.json {patch_version, youtube_version, music_version,
+                   release_tag, prerelease, assets}
 GitHub Actions outputs: skip=true|false, plus build-info fields.
 """
 import base64
@@ -36,21 +48,45 @@ DIST = ROOT / "dist"
 LOG_FILE = ROOT / "logs" / "patch-log.json"
 UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
                     "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"}
-GMS_PATCH = "app.morphe.patches.youtube.utils.gms.gmsCoreSupportPatch"
-PACKAGE = "com.thishan.youtube"
+APPS = {
+    "youtube": {
+        "slug": "youtube", "name": "YouTube",
+        "orig_package": "com.google.android.youtube",
+        "package": "com.thishan.youtube",
+        "gms_patch": "app.morphe.patches.youtube.utils.gms.gmsCoreSupportPatch",
+        # Pinned Google certs (rotation: minSdk>=33 and older),
+        # verified 2026-12-16 on 21.13.164 / 20.21.37 originals.
+        "certs": {
+            "5aad2bee6db95d17e05a08d7d1e64c10a1511879154483916b6ae6c7fd9cb0c6",
+            "3d7a1223019aa39d9ea0e3436ab7c0896bfb4fb679f4de5fe7c23f326c8f994a",
+        },
+    },
+    "music": {
+        "slug": "youtube-music", "name": "YouTube Music",
+        "orig_package": "com.google.android.apps.youtube.music",
+        "package": "com.thishan.music",
+        "gms_patch": "app.morphe.patches.music.utils.gms.gmsCoreSupportPatch",
+        # Pinned Google certs (minSdk>=33 rotation + CN=ytmusic),
+        # verified 2026-12-16 on 8.30.54 and 9.40.51 originals.
+        "certs": {
+            "6a2f65ec694a6a632acdcb5080912a565f903d4b8d83f0eb8e44fbdf2660d8e1",
+            "a2a1ad7ba7f41dfca4514e2afeb90691719af6d0fdbed4b09bbf0ed897701ceb",
+        },
+    },
+}
+# Both GmsCore patches take both package-name options; set both in
+# every build so YouTube <-> Music interop uses our package names.
+GMS_OPTIONS = [
+    "packageNameYouTube=com.thishan.youtube",
+    "packageNameYouTubeMusic=com.thishan.music",
+]
 VARIANTS = [("universal", None), ("arm64-v8a", "arm64-v8a"),
             ("armeabi-v7a", "armeabi-v7a")]
 # Derived from the universal APK (strip + re-sign), not Reseam --abi:
 # native-code patches fail for non-ARM device ABIs. See docstring.
 DERIVED_VARIANTS = [("x86", "x86"), ("x86_64", "x86_64")]
 KEY_ALIAS = "revanced"
-# Pinned Google signing certs for com.google.android.youtube
-# (cert rotation: minSdk>=33 and older). Verified 2026-12-16 on
-# 21.13.164 and 20.21.37 originals. Reject anything else.
-GOOGLE_CERT_SHA256 = {
-    "5aad2bee6db95d17e05a08d7d1e64c10a1511879154483916b6ae6c7fd9cb0c6",
-    "3d7a1223019aa39d9ea0e3436ab7c0896bfb4fb679f4de5fe7c23f326c8f994a",
-}
+MUSIC_ARCHES = ["arm64-v8a", "armeabi-v7a"]
 
 
 def run(cmd, **kw):
@@ -116,7 +152,8 @@ def main():
 
     log = json.loads(LOG_FILE.read_text()) if LOG_FILE.exists() else {"entries": []}
     done = [e for e in log["entries"] if e.get("status") == "success"]
-    if done and done[-1]["patch_version"] == patch_version and not force:
+    if (done and done[-1]["patch_version"] == patch_version
+            and done[-1].get("music_version") and not force):
         print(f"Already built patch {patch_version}; skipping.")
         set_output(skip="true", patch_version=patch_version)
         return
@@ -127,15 +164,16 @@ def main():
     bundle_url = assets.get("rvx-patches.reseam") or index["releases"][0]["download_url"]
     fetch(bundle_url, WORK / "rvx-patches.reseam")
 
-    yt_versions = []
-    for p in index["releases"][0]["patches"]:
-        if p["id"] == GMS_PATCH:
-            for pkg in p["compatibility"]["packages"]:
-                if pkg["package"] == "com.google.android.youtube":
-                    yt_versions = pkg["versions"]
-    if not yt_versions:
-        raise RuntimeError("No YouTube versions in patches.json")
-    print("Compatible YouTube versions:", yt_versions)
+    versions = {}
+    for key, app in APPS.items():
+        for p in index["releases"][0]["patches"]:
+            if p["id"] == app["gms_patch"]:
+                for pkg in p["compatibility"]["packages"]:
+                    if pkg["package"] == app["orig_package"]:
+                        versions[key] = pkg["versions"]
+        if not versions.get(key):
+            raise RuntimeError(f"No {app['name']} versions in patches.json")
+        print(f"Compatible {app['name']} versions:", versions[key])
 
     # Reseam CLI matching the bundle engine version (a newer CLI can
     # break older bundles). Bootstrap with latest to read the bundle.
@@ -167,100 +205,241 @@ def main():
     ks_pass = os.environ["RESEAM_KEYSTORE_PASSWORD"]
     (WORK / "keystore.p12").write_bytes(base64.b64decode(ks_b64))
 
-    errors = []
-    for yt in yt_versions:
-        try:
-            build_variant_set(yt, patch_version, public_key, ks_pass)
-        except Exception as e:  # try next compatible YouTube version
-            print(f"::warning::YouTube {yt} failed: {e}")
-            errors.append(f"{yt}: {e}")
-            for f in DIST.glob("*.apk"):
-                f.unlink()
-            continue
-        tag = f"youtube-{yt}-rvx-{patch_version}"
-        info = {"patch_version": patch_version, "youtube_version": yt,
-                "release_tag": tag,
-                "assets": sorted(p.name for p in DIST.glob("*.apk"))}
-        (ROOT / "build-info.json").write_text(json.dumps(info, indent=2))
-        set_output(skip="false", **{k: v for k, v in info.items()
-                                     if k != "assets"})
-        print("BUILD OK", info)
-        return
-    raise RuntimeError("All YouTube versions failed: " + " | ".join(errors))
+    built = {}
+    for key, app in APPS.items():
+        errors = []
+        for ver in versions[key]:
+            try:
+                if key == "youtube":
+                    build_youtube(ver, patch_version, public_key, ks_pass)
+                else:
+                    build_music(ver, patch_version, public_key, ks_pass)
+            except Exception as e:  # try next compatible version
+                print(f"::warning::{app['name']} {ver} failed: {e}")
+                errors.append(f"{ver}: {e}")
+                for f in DIST.glob(f"{app['slug']}-*.apk"):
+                    if key == "youtube" and f.name.startswith("youtube-music-"):
+                        continue
+                    f.unlink()
+                continue
+            built[key] = ver
+            break
+        if key not in built:
+            raise RuntimeError(
+                f"All {app['name']} versions failed: " + " | ".join(errors))
+
+    prerelease = os.environ.get("PRERELEASE", "false").lower() == "true"
+    tag = (f"rvx-{patch_version}-youtube-{built['youtube']}"
+           f"-music-{built['music']}" + ("-pre" if prerelease else ""))
+    info = {"patch_version": patch_version,
+            "youtube_version": built["youtube"],
+            "music_version": built["music"],
+            "release_tag": tag,
+            "prerelease": str(prerelease).lower(),
+            "assets": sorted(p.name for p in DIST.glob("*.apk"))}
+    (ROOT / "build-info.json").write_text(json.dumps(info, indent=2))
+    set_output(skip="false", **{k: v for k, v in info.items()
+                                 if k != "assets"})
+    print("BUILD OK", info)
 
 
-def verify_original(apk, yt):
-    """Reject unless package/version match and signer is pinned Google."""
-    badging = subprocess.run(
+def badging(apk):
+    return subprocess.run(
         [android_tool("aapt"), "dump", "badging", str(apk)],
         capture_output=True, text=True, check=True).stdout
+
+
+def verify_original(apk, app, ver):
+    """Reject unless package/version match and signer is pinned Google."""
     m = re.search(r"package: name='([^']+)' versionCode='(\d+)' "
-                  r"versionName='([^']+)'", badging)
-    if not m or m.group(1) != "com.google.android.youtube" or m.group(3) != yt:
-        raise RuntimeError(f"Original APK identity mismatch: {m.groups() if m else badging[:200]}")
-    certs = subprocess.run(
-        [android_tool("apksigner"), "verify", "--print-certs", str(apk)],
-        capture_output=True, text=True, check=True).stdout
-    digests = set(re.findall(r"certificate SHA-256 digest: ([0-9a-f]{64})", certs))
+                  r"versionName='([^']+)'", badging(apk))
+    if not m or m.group(1) != app["orig_package"] or m.group(3) != ver:
+        raise RuntimeError(
+            f"Original {app['name']} identity mismatch: "
+            f"{m.groups() if m else 'unparseable badging'}")
+    digests = signer_digests(apk)
     # Source-stamp signer is also Google but not the app signer; the
     # app signer digests must intersect the pinned set.
-    if not (digests & GOOGLE_CERT_SHA256):
+    if not (digests & app["certs"]):
         raise RuntimeError(f"Signer is not pinned Google cert: {digests}")
-    print(f"Verified original Google-signed YouTube {yt}, certs={digests}")
+    print(f"Verified original Google-signed {app['name']} {ver}, "
+          f"certs={digests}")
 
 
-def build_variant_set(yt, patch_version, public_key, ks_pass):
-    dl = WORK / f"dl-{yt}"
+def download_original(app, ver, arch=None):
+    """Download original via apkeep; return a single patchable APK.
+
+    XAPK bundles: the base APK inside is signature-verified first,
+    then APKEditor merges base + splits into one APK (the merged
+    file's own signature no longer verifies, which is expected;
+    trust comes from the verified base + config splits of the same
+    bundle, and Reseam re-signs the patched output anyway).
+    """
+    dl = WORK / f"dl-{app['slug']}-{ver}-{arch or 'default'}"
     if dl.exists():
         shutil.rmtree(dl)
-    dl.mkdir()
-    print(f"Downloading original YouTube {yt} via apkeep (APKPure mirror)")
-    run([str(WORK / "apkeep"), "-a", f"com.google.android.youtube@{yt}",
-         "-d", "apk-pure", "-o", "acknowledge_dangers=true", str(dl)])
+    dl.mkdir(parents=True)
+    opts = "acknowledge_dangers=true" + (f",arch={arch}" if arch else "")
+    print(f"Downloading original {app['name']} {ver} arch={arch} "
+          f"via apkeep (APKPure mirror)")
+    run([str(WORK / "apkeep"), "-a", f"{app['orig_package']}@{ver}",
+         "-d", "apk-pure", "-o", opts, str(dl)])
     files = [p for p in dl.iterdir() if p.suffix in (".apk", ".xapk")]
     if len(files) != 1:
         raise RuntimeError(f"apkeep produced {files}, expected one file")
     src = files[0]
-    if src.suffix == ".xapk":
-        raise RuntimeError("apkeep produced XAPK bundle; single APK expected")
-    verify_original(src, yt)
+    if src.suffix == ".apk":
+        verify_original(src, app, ver)
+        return src
+    # XAPK: verify base, then merge splits into a single APK.
+    with zipfile.ZipFile(src) as z:
+        bases = [n for n in z.namelist()
+                 if n.endswith(".apk") and not n.startswith("config.")]
+        if len(bases) != 1:
+            raise RuntimeError(f"XAPK base candidates: {bases}")
+        base = dl / "base.apk"
+        base.write_bytes(z.read(bases[0]))
+    verify_original(base, app, ver)
+    jar = WORK / "APKEditor.jar"
+    if not jar.exists():
+        rel = gh_api("repos/REAndroid/APKEditor/releases/latest")
+        asset = next(a["name"] for a in rel["assets"]
+                     if a["name"].endswith(".jar"))
+        download_release_asset("REAndroid/APKEditor", rel["tag_name"],
+                               asset, jar)
+        print("APKEditor:", rel["tag_name"], asset)
+    merged = dl / "merged.apk"
+    run(["java", "-jar", str(jar), "m", "-i", str(src),
+         "-o", str(merged)])
+    m = re.search(r"package: name='([^']+)' versionCode='\d+' "
+                  r"versionName='([^']+)'", badging(merged))
+    if not m or m.group(1) != app["orig_package"] or m.group(2) != ver:
+        raise RuntimeError(f"Merged APK identity mismatch: {m}")
+    print(f"Merged XAPK splits into single APK for {app['name']} {ver}")
+    return merged
 
+
+def patch_one(app, src, final, abi, public_key, ks_pass):
+    cmd = [str(WORK / "reseam"), "patch",
+           "--bundle", str(WORK / "rvx-patches.reseam"),
+           "--trust", public_key,
+           "--keystore", str(WORK / "keystore.p12"),
+           "--preset", "recommended",
+           "--enable", app["gms_patch"]]
+    for opt in GMS_OPTIONS:
+        cmd += ["--option", f"{app['gms_patch']}.{opt}"]
+    cmd += ["--output", str(final)]
+    if abi:
+        cmd += ["--abi", abi]
+    cmd.append(str(src))
+    env = {**os.environ, "RESEAM_KEYSTORE_PASSWORD": ks_pass}
+    run(cmd, env=env)
+    verify_final(final, app, [abi] if abi else None)
+
+
+def build_youtube(yt, patch_version, public_key, ks_pass):
+    app = APPS["youtube"]
+    src = download_original(app, yt)
+    # YouTube originals from APKPure can be XAPK bundles whose base
+    # is a single arch; the universal variant needs all ABIs' libs.
+    with zipfile.ZipFile(src) as z:
+        libs = {n.split("/")[1] for n in z.namelist()
+                if n.startswith("lib/") and n.count("/") >= 2}
+    need = {"arm64-v8a", "armeabi-v7a", "x86", "x86_64"}
+    if not need <= libs:
+        raise RuntimeError(f"YouTube {yt} libs {libs}, need {need}")
     for label, abi in VARIANTS:
         final = DIST / f"youtube-{yt}-rvx-{patch_version}-{label}.apk"
-        cmd = [str(WORK / "reseam"), "patch",
-               "--bundle", str(WORK / "rvx-patches.reseam"),
-               "--trust", public_key,
-               "--keystore", str(WORK / "keystore.p12"),
-               "--preset", "recommended",
-               "--enable", GMS_PATCH,
-               "--option", f"{GMS_PATCH}.packageNameYouTube={PACKAGE}",
-               "--output", str(final)]
-        if abi:
-            cmd += ["--abi", abi]
-        cmd.append(str(src))
-        env = {**os.environ, "RESEAM_KEYSTORE_PASSWORD": ks_pass}
-        run(cmd, env=env)
-        verify_final(final, label, abi)
-
+        patch_one(app, src, final, abi, public_key, ks_pass)
     universal = DIST / f"youtube-{yt}-rvx-{patch_version}-universal.apk"
     for label, abi in DERIVED_VARIANTS:
         final = DIST / f"youtube-{yt}-rvx-{patch_version}-{label}.apk"
         derive_abi_variant(universal, final, abi, ks_pass)
-        verify_final(final, label, abi)
+        verify_final(final, app, [abi])
 
 
-def verify_final(final, label, abi):
+def build_music(ver, patch_version, public_key, ks_pass):
+    app = APPS["music"]
+    patched = {}
+    for abi in MUSIC_ARCHES:
+        src = download_original(app, ver, arch=abi)
+        final = DIST / f"youtube-music-{ver}-rvx-{patch_version}-{abi}.apk"
+        patch_one(app, src, final, abi, public_key, ks_pass)
+        patched[abi] = final
+    universal = DIST / f"youtube-music-{ver}-rvx-{patch_version}-universal.apk"
+    combine_universal(patched["arm64-v8a"], patched["armeabi-v7a"],
+                      universal, ks_pass)
+    verify_final(universal, app, MUSIC_ARCHES)
+
+
+def combine_universal(arm64_apk, armv7_apk, final, ks_pass):
+    """Universal Music APK: arm64 build + armeabi-v7a native libs."""
+    unsigned = WORK / "music-universal-unsigned.apk"
+    aligned = WORK / "music-universal-aligned.apk"
+    sig_exts = {"SF", "RSA", "DSA", "EC", "MF"}
+    added = 0
+    with zipfile.ZipFile(arm64_apk) as zin, \
+            zipfile.ZipFile(unsigned, "w") as zout:
+        for item in zin.infolist():
+            name = item.filename
+            if (name.startswith("META-INF/") and "/" not in name[9:]
+                    and name.rsplit(".", 1)[-1].upper() in sig_exts):
+                continue
+            info = zipfile.ZipInfo(name, date_time=item.date_time)
+            info.compress_type = item.compress_type
+            info.external_attr = item.external_attr
+            info.create_system = item.create_system
+            with zin.open(item) as f:
+                zout.writestr(info, f.read())
+        with zipfile.ZipFile(armv7_apk) as z7:
+            for item in z7.infolist():
+                if not item.filename.startswith("lib/armeabi-v7a/"):
+                    continue
+                added += 1
+                info = zipfile.ZipInfo(item.filename,
+                                       date_time=item.date_time)
+                info.compress_type = item.compress_type
+                info.external_attr = item.external_attr
+                info.create_system = item.create_system
+                with z7.open(item) as f:
+                    zout.writestr(info, f.read())
+    if not added:
+        raise RuntimeError("armeabi-v7a build has no native libraries")
+    sign_derived(unsigned, aligned, final, arm64_apk, ks_pass)
+
+
+def sign_derived(unsigned, aligned, final, reference, ks_pass):
+    run([android_tool("zipalign"), "-f", "-p", "4",
+         str(unsigned), str(aligned)])
+    run([android_tool("zipalign"), "-c", "-p", "4", str(aligned)])
+    env = {**os.environ, "RESEAM_KEYSTORE_PASSWORD": ks_pass}
+    run([android_tool("apksigner"), "sign",
+         "--ks", str(WORK / "keystore.p12"),
+         "--ks-key-alias", KEY_ALIAS,
+         "--ks-pass", "env:RESEAM_KEYSTORE_PASSWORD",
+         "--key-pass", "env:RESEAM_KEYSTORE_PASSWORD",
+         "--v1-signing-enabled", "false",
+         "--v2-signing-enabled", "true",
+         "--v3-signing-enabled", "false",
+         "--v4-signing-enabled", "false",
+         "--out", str(final), str(aligned)], env=env)
+    if signer_digests(final) != signer_digests(reference):
+        raise RuntimeError("derived signer differs from reference APK")
+    unsigned.unlink(missing_ok=True)
+    aligned.unlink(missing_ok=True)
+
+
+def verify_final(final, app, abis):
     run([android_tool("apksigner"), "verify", "--verbose", str(final)])
-    badging = subprocess.run(
-        [android_tool("aapt"), "dump", "badging", str(final)],
-        capture_output=True, text=True, check=True).stdout
-    m = re.search(r"package: name='([^']+)'", badging)
-    native = re.search(r"native-code: (.+)", badging)
-    print(label, m.group(1) if m else "?", native.group(1) if native else "")
-    if not m or m.group(1) != PACKAGE:
-        raise RuntimeError(f"{label}: package is not {PACKAGE}")
-    if abi and (not native or native.group(1).strip() != f"'{abi}'"):
-        raise RuntimeError(f"{label}: native-code is not only {abi}")
+    text = badging(final)
+    m = re.search(r"package: name='([^']+)'", text)
+    native = re.search(r"native-code: (.+)", text)
+    native_set = set(re.findall(r"'([^']+)'", native.group(1))) if native else set()
+    print(final.name, m.group(1) if m else "?", sorted(native_set))
+    if not m or m.group(1) != app["package"]:
+        raise RuntimeError(f"{final.name}: package is not {app['package']}")
+    if abis and native_set != set(abis):
+        raise RuntimeError(f"{final.name}: native-code {native_set} != {abis}")
 
 
 def signer_digests(apk):
@@ -301,24 +480,7 @@ def derive_abi_variant(universal, final, abi, ks_pass):
                 zout.writestr(info, f.read())
     if not kept_libs:
         raise RuntimeError(f"universal APK has no lib/{abi}/ libraries")
-    run([android_tool("zipalign"), "-f", "-p", "4",
-         str(unsigned), str(aligned)])
-    run([android_tool("zipalign"), "-c", "-p", "4", str(aligned)])
-    env = {**os.environ, "RESEAM_KEYSTORE_PASSWORD": ks_pass}
-    run([android_tool("apksigner"), "sign",
-         "--ks", str(WORK / "keystore.p12"),
-         "--ks-key-alias", KEY_ALIAS,
-         "--ks-pass", "env:RESEAM_KEYSTORE_PASSWORD",
-         "--key-pass", "env:RESEAM_KEYSTORE_PASSWORD",
-         "--v1-signing-enabled", "false",
-         "--v2-signing-enabled", "true",
-         "--v3-signing-enabled", "false",
-         "--v4-signing-enabled", "false",
-         "--out", str(final), str(aligned)], env=env)
-    if signer_digests(final) != signer_digests(universal):
-        raise RuntimeError(f"{abi}: signer differs from universal APK")
-    unsigned.unlink(missing_ok=True)
-    aligned.unlink(missing_ok=True)
+    sign_derived(unsigned, aligned, final, universal, ks_pass)
 
 
 if __name__ == "__main__":
