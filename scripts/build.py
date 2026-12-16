@@ -2,16 +2,17 @@
 """Weekly ReVanced Extended (anddea) YouTube patch builder.
 
 Checks anddea/revanced-patches latest release, compares with
-logs/patch-log.json, and if new: downloads a compatible YouTube
-XAPK from APKPure, patches it with the Reseam CLI (GmsCore support,
-package com.thishan.youtube), and produces universal / arm64-v8a /
-armeabi-v7a APKs signed with our keystore.
+logs/patch-log.json, and if new: downloads a compatible original
+YouTube APK (apkeep/APKPure mirror), VERIFIES it is Google-signed
+(pinned cert digests, package + version checked, rejected on
+mismatch), patches it with the Reseam CLI version matching the
+bundle's engine (GmsCore support, package com.thishan.youtube),
+and produces universal / arm64-v8a / armeabi-v7a APKs signed with
+our keystore.
 
 Outputs (when a build happens):
-  dist/youtube-<yt>-rvx-<patch>-universal.apk
-  dist/youtube-<yt>-rvx-<patch>-arm64-v8a.apk
-  dist/youtube-<yt>-rvx-<patch>-armeabi-v7a.apk
-  build-info.json  {patch_version, youtube_version, release_tag, assets}
+  dist/youtube-<yt>-rvx-<patch>-{universal,arm64-v8a,armeabi-v7a}.apk
+  build-info.json {patch_version, youtube_version, release_tag, assets}
 GitHub Actions outputs: skip=true|false, plus build-info fields.
 """
 import base64
@@ -20,9 +21,7 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 import urllib.request
-import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -35,6 +34,13 @@ GMS_PATCH = "app.morphe.patches.youtube.utils.gms.gmsCoreSupportPatch"
 PACKAGE = "com.thishan.youtube"
 VARIANTS = [("universal", None), ("arm64-v8a", "arm64-v8a"),
             ("armeabi-v7a", "armeabi-v7a")]
+# Pinned Google signing certs for com.google.android.youtube
+# (cert rotation: minSdk>=33 and older). Verified 2026-12-16 on
+# 21.13.164 and 20.21.37 originals. Reject anything else.
+GOOGLE_CERT_SHA256 = {
+    "5aad2bee6db95d17e05a08d7d1e64c10a1511879154483916b6ae6c7fd9cb0c6",
+    "3d7a1223019aa39d9ea0e3436ab7c0896bfb4fb679f4de5fe7c23f326c8f994a",
+}
 
 
 def run(cmd, **kw):
@@ -80,6 +86,14 @@ def android_tool(name):
     raise RuntimeError(f"{name} not found (ANDROID_HOME={home})")
 
 
+def download_release_asset(repo, tag, asset_name, dest):
+    rel = gh_api(f"repos/{repo}/releases/tags/{tag}")
+    url = next(a["browser_download_url"] for a in rel["assets"]
+               if a["name"] == asset_name)
+    fetch(url, dest)
+    return dest
+
+
 def main():
     force = os.environ.get("FORCE", "false").lower() == "true"
     WORK.mkdir(exist_ok=True)
@@ -113,22 +127,32 @@ def main():
         raise RuntimeError("No YouTube versions in patches.json")
     print("Compatible YouTube versions:", yt_versions)
 
-    # Reseam CLI (latest release, linux x64 asset)
+    # Reseam CLI matching the bundle engine version (a newer CLI can
+    # break older bundles). Bootstrap with latest to read the bundle.
     rrel = gh_api("repos/Reseam/reseam/releases/latest")
-    rurl = next(a["browser_download_url"] for a in rrel["assets"]
-                if a["name"] == "reseam-linux-x64")
-    fetch(rurl, WORK / "reseam")
+    download_release_asset("Reseam/reseam", rrel["tag_name"],
+                           "reseam-linux-x64", WORK / "reseam")
     os.chmod(WORK / "reseam", 0o755)
-    print("Reseam CLI:", rrel["tag_name"])
+    listing = subprocess.run(
+        [str(WORK / "reseam"), "bundle", "list", "--verbose",
+         str(WORK / "rvx-patches.reseam")],
+        capture_output=True, text=True, check=True).stdout
+    m = re.search(r"^engine:\s*(\S+)", listing, re.M)
+    engine = m.group(1) if m else None
+    print("Bundle engine:", engine, "| latest CLI:", rrel["tag_name"])
+    if engine and f"v{engine}" != rrel["tag_name"]:
+        download_release_asset("Reseam/reseam", f"v{engine}",
+                               "reseam-linux-x64", WORK / "reseam")
+        os.chmod(WORK / "reseam", 0o755)
+        print(f"Using Reseam CLI v{engine} to match bundle")
 
-    # APKEditor for merging patched splits into single APKs
-    arel = gh_api("repos/REAndroid/APKEditor/releases/latest")
-    aurl = next(a["browser_download_url"] for a in arel["assets"]
-                if a["name"].endswith(".jar"))
-    fetch(aurl, WORK / "APKEditor.jar")
-    print("APKEditor:", arel["tag_name"])
+    # apkeep for downloading the original APK
+    arel = gh_api("repos/EFForg/apkeep/releases/latest")
+    download_release_asset("EFForg/apkeep", arel["tag_name"],
+                           "apkeep-x86_64-unknown-linux-gnu", WORK / "apkeep")
+    os.chmod(WORK / "apkeep", 0o755)
+    print("apkeep:", arel["tag_name"])
 
-    # Signing keystore from secret
     ks_b64 = os.environ["RESEAM_KEYSTORE_BASE64"]
     ks_pass = os.environ["RESEAM_KEYSTORE_PASSWORD"]
     (WORK / "keystore.p12").write_bytes(base64.b64decode(ks_b64))
@@ -155,35 +179,44 @@ def main():
     raise RuntimeError("All YouTube versions failed: " + " | ".join(errors))
 
 
+def verify_original(apk, yt):
+    """Reject unless package/version match and signer is pinned Google."""
+    badging = subprocess.run(
+        [android_tool("aapt"), "dump", "badging", str(apk)],
+        capture_output=True, text=True, check=True).stdout
+    m = re.search(r"package: name='([^']+)' versionCode='(\d+)' "
+                  r"versionName='([^']+)'", badging)
+    if not m or m.group(1) != "com.google.android.youtube" or m.group(3) != yt:
+        raise RuntimeError(f"Original APK identity mismatch: {m.groups() if m else badging[:200]}")
+    certs = subprocess.run(
+        [android_tool("apksigner"), "verify", "--print-certs", str(apk)],
+        capture_output=True, text=True, check=True).stdout
+    digests = set(re.findall(r"certificate SHA-256 digest: ([0-9a-f]{64})", certs))
+    # Source-stamp signer is also Google but not the app signer; the
+    # app signer digests must intersect the pinned set.
+    if not (digests & GOOGLE_CERT_SHA256):
+        raise RuntimeError(f"Signer is not pinned Google cert: {digests}")
+    print(f"Verified original Google-signed YouTube {yt}, certs={digests}")
+
+
 def build_variant_set(yt, patch_version, public_key, ks_pass):
-    xapk = WORK / f"youtube-{yt}.xapk"
-    url = f"https://d.apkpure.com/b/XAPK/com.google.android.youtube?version={yt}"
-    print(f"Downloading YouTube {yt} XAPK from APKPure")
-    fetch(url, xapk)
-    if not zipfile.is_zipfile(xapk):
-        raise RuntimeError("APKPure download is not a zip (blocked?)")
-    src = WORK / f"src-{yt}"
-    if src.exists():
-        shutil.rmtree(src)
-    src.mkdir()
-    with zipfile.ZipFile(xapk) as z:
-        names = [n for n in z.namelist() if n.endswith(".apk")]
-        z.extractall(src, members=names)
-    apks = sorted(src.glob("*.apk"))
-    base = next((p for p in apks if p.name == "com.google.android.youtube.apk"),
-                max(apks, key=lambda p: p.stat().st_size))
-    splits = [p for p in apks if p != base]
-    print("base:", base.name, "splits:", [p.name for p in splits])
-    info = subprocess.run([str(WORK / "reseam"), "info", str(base)],
-                          capture_output=True, text=True)
-    print(info.stdout, info.stderr)
-    if yt not in (info.stdout + info.stderr):
-        raise RuntimeError(f"Base APK version mismatch, expected {yt}")
+    dl = WORK / f"dl-{yt}"
+    if dl.exists():
+        shutil.rmtree(dl)
+    dl.mkdir()
+    print(f"Downloading original YouTube {yt} via apkeep (APKPure mirror)")
+    run([str(WORK / "apkeep"), "-a", f"com.google.android.youtube@{yt}",
+         "-d", "apk-pure", "-o", "acknowledge_dangers=true", str(dl)])
+    files = [p for p in dl.iterdir() if p.suffix in (".apk", ".xapk")]
+    if len(files) != 1:
+        raise RuntimeError(f"apkeep produced {files}, expected one file")
+    src = files[0]
+    if src.suffix == ".xapk":
+        raise RuntimeError("apkeep produced XAPK bundle; single APK expected")
+    verify_original(src, yt)
 
     for label, abi in VARIANTS:
-        out_dir = WORK / f"out-{label}"
-        if out_dir.exists():
-            shutil.rmtree(out_dir)
+        final = DIST / f"youtube-{yt}-rvx-{patch_version}-{label}.apk"
         cmd = [str(WORK / "reseam"), "patch",
                "--bundle", str(WORK / "rvx-patches.reseam"),
                "--trust", public_key,
@@ -191,38 +224,23 @@ def build_variant_set(yt, patch_version, public_key, ks_pass):
                "--preset", "recommended",
                "--enable", GMS_PATCH,
                "--option", f"{GMS_PATCH}.packageNameYouTube={PACKAGE}",
-               "--output-dir", str(out_dir)]
-        for s in splits:
-            cmd += ["--split", str(s)]
+               "--output", str(final)]
         if abi:
             cmd += ["--abi", abi]
-        cmd.append(str(base))
+        cmd.append(str(src))
         env = {**os.environ, "RESEAM_KEYSTORE_PASSWORD": ks_pass}
         run(cmd, env=env)
-
-        merged = WORK / f"merged-{label}.apk"
-        run(["java", "-jar", str(WORK / "APKEditor.jar"), "m",
-             "-i", str(out_dir), "-o", str(merged), "-f"])
-        aligned = WORK / f"aligned-{label}.apk"
-        run([android_tool("zipalign"), "-f", "-p", "4",
-             str(merged), str(aligned)])
-        final = DIST / f"youtube-{yt}-rvx-{patch_version}-{label}.apk"
-        run([android_tool("apksigner"), "sign",
-             "--ks", str(WORK / "keystore.p12"),
-             "--ks-pass", f"pass:{ks_pass}",
-             "--out", str(final), str(aligned)])
         run([android_tool("apksigner"), "verify", "--verbose", str(final)])
         badging = subprocess.run(
             [android_tool("aapt"), "dump", "badging", str(final)],
             capture_output=True, text=True, check=True).stdout
-        m = re.search(r"package: name='([^']+)' versionCode='(\d+)' "
-                      r"versionName='([^']+)'", badging)
-        print(label, m.groups() if m else badging[:200])
+        m = re.search(r"package: name='([^']+)'", badging)
+        native = re.search(r"native-code: (.+)", badging)
+        print(label, m.group(1) if m else "?", native.group(1) if native else "")
         if not m or m.group(1) != PACKAGE:
             raise RuntimeError(f"{label}: package is not {PACKAGE}")
-        if abi and f"native-code: '{abi}'" not in badging:
-            print(f"::warning::{label}: native-code line: "
-                  f"{[l for l in badging.splitlines() if 'native' in l]}")
+        if abi and (not native or native.group(1).strip() != f"'{abi}'"):
+            raise RuntimeError(f"{label}: native-code is not only {abi}")
 
 
 if __name__ == "__main__":
