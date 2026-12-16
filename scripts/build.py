@@ -7,11 +7,16 @@ YouTube APK (apkeep/APKPure mirror), VERIFIES it is Google-signed
 (pinned cert digests, package + version checked, rejected on
 mismatch), patches it with the Reseam CLI version matching the
 bundle's engine (GmsCore support, package com.thishan.youtube),
-and produces universal / arm64-v8a / armeabi-v7a APKs signed with
-our keystore.
+and produces universal / arm64-v8a / armeabi-v7a / x86 / x86_64
+APKs signed with our keystore. The x86 variants (Chromebook / PC
+Android emulator) are derived from the universal APK by stripping
+the other ABIs' native libraries and re-signing with the same key:
+Reseam native-code patches only edit ARM libraries and fail when
+patching for a non-ARM device ABI, while the universal build
+already carries the x86/x86_64 libraries.
 
 Outputs (when a build happens):
-  dist/youtube-<yt>-rvx-<patch>-{universal,arm64-v8a,armeabi-v7a}.apk
+  dist/youtube-<yt>-rvx-<patch>-{universal,arm64-v8a,armeabi-v7a,x86,x86_64}.apk
   build-info.json {patch_version, youtube_version, release_tag, assets}
 GitHub Actions outputs: skip=true|false, plus build-info fields.
 """
@@ -22,6 +27,7 @@ import re
 import shutil
 import subprocess
 import urllib.request
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -34,6 +40,10 @@ GMS_PATCH = "app.morphe.patches.youtube.utils.gms.gmsCoreSupportPatch"
 PACKAGE = "com.thishan.youtube"
 VARIANTS = [("universal", None), ("arm64-v8a", "arm64-v8a"),
             ("armeabi-v7a", "armeabi-v7a")]
+# Derived from the universal APK (strip + re-sign), not Reseam --abi:
+# native-code patches fail for non-ARM device ABIs. See docstring.
+DERIVED_VARIANTS = [("x86", "x86"), ("x86_64", "x86_64")]
+KEY_ALIAS = "revanced"
 # Pinned Google signing certs for com.google.android.youtube
 # (cert rotation: minSdk>=33 and older). Verified 2026-12-16 on
 # 21.13.164 and 20.21.37 originals. Reject anything else.
@@ -230,17 +240,85 @@ def build_variant_set(yt, patch_version, public_key, ks_pass):
         cmd.append(str(src))
         env = {**os.environ, "RESEAM_KEYSTORE_PASSWORD": ks_pass}
         run(cmd, env=env)
-        run([android_tool("apksigner"), "verify", "--verbose", str(final)])
-        badging = subprocess.run(
-            [android_tool("aapt"), "dump", "badging", str(final)],
-            capture_output=True, text=True, check=True).stdout
-        m = re.search(r"package: name='([^']+)'", badging)
-        native = re.search(r"native-code: (.+)", badging)
-        print(label, m.group(1) if m else "?", native.group(1) if native else "")
-        if not m or m.group(1) != PACKAGE:
-            raise RuntimeError(f"{label}: package is not {PACKAGE}")
-        if abi and (not native or native.group(1).strip() != f"'{abi}'"):
-            raise RuntimeError(f"{label}: native-code is not only {abi}")
+        verify_final(final, label, abi)
+
+    universal = DIST / f"youtube-{yt}-rvx-{patch_version}-universal.apk"
+    for label, abi in DERIVED_VARIANTS:
+        final = DIST / f"youtube-{yt}-rvx-{patch_version}-{label}.apk"
+        derive_abi_variant(universal, final, abi, ks_pass)
+        verify_final(final, label, abi)
+
+
+def verify_final(final, label, abi):
+    run([android_tool("apksigner"), "verify", "--verbose", str(final)])
+    badging = subprocess.run(
+        [android_tool("aapt"), "dump", "badging", str(final)],
+        capture_output=True, text=True, check=True).stdout
+    m = re.search(r"package: name='([^']+)'", badging)
+    native = re.search(r"native-code: (.+)", badging)
+    print(label, m.group(1) if m else "?", native.group(1) if native else "")
+    if not m or m.group(1) != PACKAGE:
+        raise RuntimeError(f"{label}: package is not {PACKAGE}")
+    if abi and (not native or native.group(1).strip() != f"'{abi}'"):
+        raise RuntimeError(f"{label}: native-code is not only {abi}")
+
+
+def signer_digests(apk):
+    certs = subprocess.run(
+        [android_tool("apksigner"), "verify", "--print-certs", str(apk)],
+        capture_output=True, text=True, check=True).stdout
+    return set(re.findall(r"certificate SHA-256 digest: ([0-9a-f]{64})", certs))
+
+
+def derive_abi_variant(universal, final, abi, ks_pass):
+    """Strip other ABIs' libs from the universal APK and re-sign.
+
+    Keeps only lib/<abi>/, preserves each entry's compression type
+    (stored native libs stay stored), strips only signature files
+    (META-INF/services/* is kept), zipaligns, and signs with the
+    same keystore/alias and v2 scheme as the Reseam outputs.
+    """
+    unsigned = WORK / f"derived-{abi}-unsigned.apk"
+    aligned = WORK / f"derived-{abi}-aligned.apk"
+    sig_exts = {"SF", "RSA", "DSA", "EC", "MF"}
+    kept_libs = 0
+    with zipfile.ZipFile(universal) as zin, \
+            zipfile.ZipFile(unsigned, "w") as zout:
+        for item in zin.infolist():
+            name = item.filename
+            if name.startswith("lib/"):
+                if not name.startswith(f"lib/{abi}/"):
+                    continue
+                kept_libs += 1
+            if (name.startswith("META-INF/") and "/" not in name[9:]
+                    and name.rsplit(".", 1)[-1].upper() in sig_exts):
+                continue
+            info = zipfile.ZipInfo(name, date_time=item.date_time)
+            info.compress_type = item.compress_type
+            info.external_attr = item.external_attr
+            info.create_system = item.create_system
+            with zin.open(item) as f:
+                zout.writestr(info, f.read())
+    if not kept_libs:
+        raise RuntimeError(f"universal APK has no lib/{abi}/ libraries")
+    run([android_tool("zipalign"), "-f", "-p", "4",
+         str(unsigned), str(aligned)])
+    run([android_tool("zipalign"), "-c", "-p", "4", str(aligned)])
+    env = {**os.environ, "RESEAM_KEYSTORE_PASSWORD": ks_pass}
+    run([android_tool("apksigner"), "sign",
+         "--ks", str(WORK / "keystore.p12"),
+         "--ks-key-alias", KEY_ALIAS,
+         "--ks-pass", "env:RESEAM_KEYSTORE_PASSWORD",
+         "--key-pass", "env:RESEAM_KEYSTORE_PASSWORD",
+         "--v1-signing-enabled", "false",
+         "--v2-signing-enabled", "true",
+         "--v3-signing-enabled", "false",
+         "--v4-signing-enabled", "false",
+         "--out", str(final), str(aligned)], env=env)
+    if signer_digests(final) != signer_digests(universal):
+        raise RuntimeError(f"{abi}: signer differs from universal APK")
+    unsigned.unlink(missing_ok=True)
+    aligned.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
