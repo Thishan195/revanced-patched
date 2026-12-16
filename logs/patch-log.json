@@ -1,1 +1,11 @@
-{"entries":[]}
+{
+  "entries": [
+    {
+      "date": "2026-12-16T21:16:29.197597+00:00",
+      "patch_version": "5.0.0-dev.2",
+      "youtube_version": "21.13.164",
+      "release_tag": "youtube-21.13.164-rvx-5.0.0-dev.2",
+      "status": "success"
+    }
+  ]
+}
