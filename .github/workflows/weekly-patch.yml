@@ -62,6 +62,10 @@ jobs:
           YouTube Music: package com.thishan.music — variants universal, arm64-v8a, armeabi-v7a (Google ships no x86/x86_64 Music build).
           GmsCore / MicroG required for sign-in.
           EOF
+          # Changelog of the exact upstream patch version used,
+          # captured by build.py from the anddea release it built.
+          test -s upstream-notes.md
+          cat upstream-notes.md >> notes.md
           args=()
           if [ "$PRERELEASE" = "true" ]; then args+=(--prerelease); fi
           gh release create "$TAG" dist/*.apk \
