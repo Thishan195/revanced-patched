@@ -2,7 +2,7 @@
 
 # 🧩 revanced-patched
 
-**Pre-built YouTube & YouTube Music APKs, patched with ReVanced Extended (RVX) patches — rebuilt automatically every week.**
+**Pre-built YouTube & YouTube Music APKs, patched with ReVanced Extended (RVX) patches — checked and rebuilt automatically every day.**
 
 <br>
 
@@ -10,7 +10,7 @@
      release / workflow / downloads badges below only render once
      this repo is made public. -->
 <a href="https://github.com/Thishan195/revanced-patched/releases"><img src="https://img.shields.io/github/v/release/Thishan195/revanced-patched?include_prereleases&style=for-the-badge&logo=github&label=Latest%20Release" alt="Latest Release" /></a>
-<a href="https://github.com/Thishan195/revanced-patched/actions/workflows/weekly-patch.yml"><img src="https://img.shields.io/github/actions/workflow/status/Thishan195/revanced-patched/weekly-patch.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=white&label=Weekly%20Patch" alt="Weekly Patch workflow" /></a>
+<a href="https://github.com/Thishan195/revanced-patched/actions/workflows/weekly-patch.yml"><img src="https://img.shields.io/github/actions/workflow/status/Thishan195/revanced-patched/weekly-patch.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=white&label=Daily%20Patch" alt="Daily Patch workflow" /></a>
 <a href="https://github.com/Thishan195/revanced-patched/releases"><img src="https://img.shields.io/github/downloads/Thishan195/revanced-patched/total?style=for-the-badge&logo=github&label=Downloads" alt="Downloads" /></a>
 <br>
 <a href="https://github.com/anddea/revanced-patches"><img src="https://img.shields.io/badge/Patches-anddea%2Frevanced--patches-8A2BE2?style=for-the-badge&logo=github" alt="Upstream patches" /></a>
@@ -28,7 +28,7 @@
 
 ## 📦 About
 
-Every **Monday around 09:00 (Asia/Colombo)**, GitHub Actions checks
+Every **day around 09:00 (Asia/Colombo)**, GitHub Actions checks
 [anddea/revanced-patches](https://github.com/anddea/revanced-patches) for a new
 RVX patch release. When one appears, compatible original YouTube and YouTube
 Music APKs are patched with the Reseam CLI and published to
@@ -105,8 +105,8 @@ with the same key, so updates install in place and keep your settings.
 <details>
 <summary><strong>Pipeline details</strong></summary>
 
-- **Schedule:** weekly, Monday ~09:00 Asia/Colombo, plus manual runs from
-  Actions → *Weekly ReVanced patch* → *Run workflow*
+- **Schedule:** daily, ~09:00 Asia/Colombo, plus manual runs from
+  Actions → *Daily ReVanced patch* → *Run workflow*
   (tick *force* to rebuild the current patch version, *prerelease* to publish
   as a pre-release).
 - **Upstream check:** the latest anddea/revanced-patches release is compared
