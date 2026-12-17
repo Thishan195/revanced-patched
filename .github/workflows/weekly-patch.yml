@@ -1,9 +1,9 @@
-name: Weekly ReVanced patch
+name: Daily ReVanced patch
 
 on:
   schedule:
-    # Monday 03:30 UTC = Monday 09:00 Asia/Colombo
-    - cron: "30 3 * * 1"
+    # Daily 03:30 UTC = 09:00 Asia/Colombo
+    - cron: "30 3 * * *"
   workflow_dispatch:
     inputs:
       force:
@@ -19,7 +19,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: weekly-patch
+  group: daily-patch
   cancel-in-progress: false
 
 jobs:
