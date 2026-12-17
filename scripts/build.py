@@ -30,6 +30,8 @@ Outputs (when a build happens):
   dist/youtube-music-<music>-rvx-<patch>-{universal,arm64-v8a,armeabi-v7a}.apk
   build-info.json {patch_version, youtube_version, music_version,
                    release_tag, prerelease, assets}
+  upstream-notes.md  release notes of the exact anddea release
+                   used, for inclusion in our release description
 GitHub Actions outputs: skip=true|false, plus build-info fields.
 """
 import base64
@@ -140,6 +142,33 @@ def download_release_asset(repo, tag, asset_name, dest):
     return dest
 
 
+def write_upstream_notes(rel, patch_version):
+    """Save the changelog of the exact upstream release being built.
+
+    Uses the release object fetched at build start (not a fresh
+    "latest" lookup at publish time), so the notes always match the
+    patch version actually applied, even if upstream publishes a
+    newer release while the build runs.
+    """
+    tag = rel.get("tag_name", "")
+    if tag.lstrip("v") != patch_version:
+        raise RuntimeError(
+            f"Upstream notes version mismatch: {tag} != {patch_version}")
+    url = rel.get("html_url") or (
+        f"https://github.com/anddea/revanced-patches/releases/tag/{tag}")
+    body = (rel.get("body") or "").strip()
+    if not body:
+        body = "_No changelog was published for this upstream release._"
+    notes = (
+        "\n---\n\n"
+        f"## Upstream patches changelog\n\n"
+        f"Release notes from [anddea/revanced-patches {tag}]({url}), "
+        f"the exact patch version used for this build:\n\n"
+        f"{body}\n")
+    (ROOT / "upstream-notes.md").write_text(notes)
+    print(f"Wrote upstream-notes.md for {tag} ({len(notes)} chars)")
+
+
 def main():
     force = os.environ.get("FORCE", "false").lower() == "true"
     WORK.mkdir(exist_ok=True)
@@ -237,6 +266,7 @@ def main():
             "release_tag": tag,
             "prerelease": str(prerelease).lower(),
             "assets": sorted(p.name for p in DIST.glob("*.apk"))}
+    write_upstream_notes(rel, patch_version)
     (ROOT / "build-info.json").write_text(json.dumps(info, indent=2))
     set_output(skip="false", **{k: v for k, v in info.items()
                                  if k != "assets"})
