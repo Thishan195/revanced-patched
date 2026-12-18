@@ -2,8 +2,8 @@ name: Daily ReVanced patch
 
 on:
   schedule:
-    # Daily 03:30 UTC = 09:00 Asia/Colombo
-    - cron: "30 3 * * *"
+    # Daily 03:37 UTC = 09:07 Asia/Colombo
+    - cron: "37 3 * * *"
   workflow_dispatch:
     inputs:
       force:
