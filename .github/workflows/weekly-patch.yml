@@ -90,4 +90,5 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add logs/patch-log.json
           git commit -m "log: built RVX ${PATCH_VERSION} for YouTube ${YOUTUBE_VERSION} + Music ${MUSIC_VERSION}"
+          git pull --rebase origin main
           git push
