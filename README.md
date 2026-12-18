@@ -73,6 +73,8 @@ Whatever the upstream RVX patches provide for the target app versions, including
 
 ## 📥 Downloads
 
+> **Easier download page: [rvx.us.ci](https://rvx.us.ci)** — same builds, with sizes and changelog.
+
 ➡️ **Releases:** https://github.com/Thishan195/revanced-patched/releases
 
 Pick the variant that matches your device:
