@@ -1,5 +1,12 @@
 <div align="center">
 
+<img src="assets/banner.jpg" alt="YouTube & Music, patched automatically" width="100%" />
+
+<br>
+
+<img src="assets/icon.jpg" alt="ReVanced Builds icon" width="96" />
+
+
 # 🧩 revanced-patched
 
 **Pre-built YouTube & YouTube Music APKs, patched with ReVanced Extended (RVX) patches — checked and rebuilt automatically every day.**
