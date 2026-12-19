@@ -24,6 +24,15 @@
       "release_tag": "rvx-5.0.0-dev.4-youtube-21.13.164-music-9.40.51",
       "prerelease": false,
       "status": "success"
+    },
+    {
+      "date": "2026-12-19T03:39:48.136846+00:00",
+      "patch_version": "5.0.0-dev.5",
+      "youtube_version": "21.13.164",
+      "music_version": "9.40.51",
+      "release_tag": "rvx-5.0.0-dev.5-youtube-21.13.164-music-9.40.51",
+      "prerelease": false,
+      "status": "success"
     }
   ]
 }
